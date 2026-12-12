@@ -5,14 +5,23 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+from starlette.middleware.sessions import SessionMiddleware
 import os
+import json
 from pathlib import Path
+import secrets
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=os.getenv("TEACHER_SESSION_SECRET", "mergington-development-secret"),
+)
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
@@ -77,6 +86,34 @@ activities = {
     }
 }
 
+TEACHERS_FILE = Path(__file__).parent / "teachers.json"
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def get_teachers():
+    try:
+        with TEACHERS_FILE.open("r", encoding="utf-8") as teacher_file:
+            data = json.load(teacher_file)
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def is_authenticated(request: Request):
+    return request.session.get("is_admin") is True
+
+
+def require_admin(request: Request):
+    if not is_authenticated(request):
+        raise HTTPException(
+            status_code=401,
+            detail="Teacher authentication required",
+        )
+
 
 @app.get("/")
 def root():
@@ -88,9 +125,40 @@ def get_activities():
     return activities
 
 
+@app.get("/auth/status")
+def get_auth_status(request: Request):
+    return {
+        "is_admin": is_authenticated(request),
+        "username": request.session.get("username"),
+    }
+
+
+@app.post("/auth/login")
+def login(login_request: LoginRequest, request: Request):
+    teachers = get_teachers()
+    password = teachers.get(login_request.username)
+    if password is None or not secrets.compare_digest(password, login_request.password):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    request.session["is_admin"] = True
+    request.session["username"] = login_request.username
+    return {
+        "message": "Logged in successfully",
+        "username": login_request.username,
+    }
+
+
+@app.post("/auth/logout")
+def logout(request: Request):
+    request.session.clear()
+    return {"message": "Logged out successfully"}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(activity_name: str, email: str, request: Request):
     """Sign up a student for an activity"""
+    require_admin(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -105,14 +173,22 @@ def signup_for_activity(activity_name: str, email: str):
             detail="Student is already signed up"
         )
 
+    if len(activity["participants"]) >= activity["max_participants"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Activity is full"
+        )
+
     # Add student
     activity["participants"].append(email)
     return {"message": f"Signed up {email} for {activity_name}"}
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(activity_name: str, email: str, request: Request):
     """Unregister a student from an activity"""
+    require_admin(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
